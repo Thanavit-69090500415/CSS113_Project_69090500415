@@ -95,3 +95,38 @@ def bfs(graph, start):
                 queue.append(u)
     unvisited = [v for v in range(graph.n) if not visited[v]]
     return TraversalResult("BFS (Breadth-First Search)", start, order, tree, unvisited)
+
+
+# ----------------------------- Dijkstra -----------------------------
+def dijkstra(graph, source, target):
+    """เส้นทางที่น้ำหนักรวมน้อยที่สุดจาก source ไป target ด้วย Priority Queue (min-heap)"""
+    for _, _, w in graph.edges:
+        if w < 0:
+            raise NegativeWeightError(
+                "พบเส้นเชื่อมน้ำหนักติดลบ: Dijkstra ใช้ได้เฉพาะน้ำหนักไม่ติดลบ")
+    dist = [INF] * graph.n
+    parent = [-1] * graph.n
+    done = [False] * graph.n
+    dist[source] = 0
+    heap = [(0, source)]                           # (ระยะทางชั่วคราว, จุดยอด)
+    while heap:
+        d, u = heapq.heappop(heap)
+        if done[u]:
+            continue                               # รายการเก่าที่ถูกแทนที่แล้ว (lazy deletion)
+        done[u] = True
+        if u == target:
+            break                                  # ค่าของ target ถูกยืนยันแล้ว
+        for v, w in graph.adj[u]:
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                parent[v] = u
+                heapq.heappush(heap, (nd, v))
+    if not done[target]:
+        return PathResult(source, target, False)
+    path, cur = [], target
+    while cur != -1:
+        path.append(cur)
+        cur = parent[cur]
+    path.reverse()
+    return PathResult(source, target, True, dist[target], path)
