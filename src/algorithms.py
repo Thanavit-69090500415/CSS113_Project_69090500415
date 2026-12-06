@@ -130,3 +130,67 @@ def dijkstra(graph, source, target):
         cur = parent[cur]
     path.reverse()
     return PathResult(source, target, True, dist[target], path)
+
+
+# ----------------------------- Prim -----------------------------
+def prim(graph, start):
+    """Prim: ขยายต้นไม้จาก start โดยเลือกเส้นเชื่อมเบาที่สุดที่ออกจากต้นไม้เสมอ (min-heap)"""
+    in_tree = [False] * graph.n
+    in_tree[start] = True
+    heap = [(w, start, v) for v, w in graph.adj[start]]
+    heapq.heapify(heap)                            # (น้ำหนัก, จากจุด, ถึงจุด)
+    edges, total = [], 0
+    while heap and len(edges) < graph.n - 1:
+        w, u, v = heapq.heappop(heap)
+        if in_tree[v]:
+            continue                               # ปลายอีกด้านอยู่ในต้นไม้แล้ว -> จะเกิดวงจร ข้าม
+        in_tree[v] = True
+        edges.append((min(u, v), max(u, v), w))
+        total += w
+        for x, wx in graph.adj[v]:
+            if not in_tree[x]:
+                heapq.heappush(heap, (wx, v, x))
+    unreached = [v for v in range(graph.n) if not in_tree[v]]
+    return MSTResult("Prim", start, edges, total, not unreached, 1, unreached)
+
+
+# ----------------------------- Kruskal -----------------------------
+class DisjointSet:
+    """Union-Find (path halving + union by rank) ใช้ตรวจว่าเส้นเชื่อมทำให้เกิดวงจรหรือไม่"""
+
+    def __init__(self, n):
+        self.parent = list(range(n))
+        self.rank = [0] * n
+
+    def find(self, x):
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]   # path halving
+            x = self.parent[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return False                           # อยู่ชุดเดียวกันแล้ว -> จะเกิดวงจร
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+        return True
+
+
+def kruskal(graph):
+    """Kruskal: เรียงเส้นเชื่อมตามน้ำหนัก แล้วเลือกทีละเส้นถ้าไม่ทำให้เกิดวงจร"""
+    ordered = sorted(((min(u, v), max(u, v), w) for u, v, w in graph.edges),
+                     key=lambda e: e[2])           # sorted() เป็น stable sort
+    ds = DisjointSet(graph.n)
+    edges, total = [], 0
+    for u, v, w in ordered:
+        if ds.union(u, v):
+            edges.append((u, v, w))
+            total += w
+            if len(edges) == graph.n - 1:
+                break
+    components = graph.n - len(edges)              # ป่าที่มี k เส้น จาก n จุด -> n-k ต้นไม้
+    return MSTResult("Kruskal", None, edges, total, components == 1, components)
