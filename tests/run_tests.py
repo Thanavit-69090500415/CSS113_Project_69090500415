@@ -10,14 +10,18 @@
                         - Dijkstra  เทียบ Floyd-Warshall
                         - Prim / Kruskal เทียบการไล่ทุกชุดเส้นเชื่อม (brute force) และเทียบกันเอง
                         - DFS / BFS เทียบเซตจุดยอดที่ไปถึงได้
-  4. TestCLI        : รันโปรแกรมจริงผ่านบรรทัดคำสั่ง เทียบผลกับไฟล์ expected/ และรหัสออก (exit code)
+  4. TestCLI        : ตรวจคำสั่ง CLI/เมนู และทดสอบเปิดโปรแกรมจริงเทียบไฟล์ expected/
 """
+import contextlib
 import itertools
+import io
 import os
 import random
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -25,9 +29,11 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import algorithms as alg                                     # noqa: E402
 from graph_io import GraphFormatError, parse_graph_text, read_graph  # noqa: E402
+import main as cli                                           # noqa: E402
 
 DATA = os.path.join(HERE, "data")
 MAIN = os.path.join(ROOT, "src", "main.py")
+CLI_TIMEOUT_SECONDS = 30
 
 
 def load(name):
@@ -180,15 +186,35 @@ class TestInvalid(unittest.TestCase):
     def test_invalid06_extra_lines(self):
         self.check("invalid06_extra_lines.txt", "เกินมา 1")
 
-    def test_other_bad_formats(self):
-        for text in ["", "   \n\n", "5", "0 0", "3 -1", "2 1\n0 1", "2 1\n0 1 nan", "2 1\n0 1 inf",
-                     "2 1\n0 1 1_0", "a b"]:
-            with self.assertRaises(GraphFormatError, msg=repr(text)):
-                parse_graph_text(text)
-
     def test_blank_lines_are_ignored(self):
         g = parse_graph_text("\n3 2\n\n0 1 1\n\n1 2 2\n\n")
         self.assertEqual((g.n, g.m), (3, 2))
+
+
+_BAD_GRAPH_TEXTS = [
+    ("empty_file", ""),
+    ("blank_file", "   \n\n"),
+    ("incomplete_header", "5"),
+    ("zero_vertices", "0 0"),
+    ("negative_edge_count", "3 -1"),
+    ("incomplete_edge", "2 1\n0 1"),
+    ("nan_weight", "2 1\n0 1 nan"),
+    ("infinite_weight", "2 1\n0 1 inf"),
+    ("underscored_weight", "2 1\n0 1 1_0"),
+    ("nonnumeric_header", "a b"),
+]
+
+
+def _make_bad_graph_test(name, text):
+    def test(self):
+        with self.assertRaises(GraphFormatError, msg=repr(text)):
+            parse_graph_text(text)
+    test.__name__ = "test_rejects_" + name
+    return test
+
+
+for _name, _text in _BAD_GRAPH_TEXTS:
+    setattr(TestInvalid, "test_rejects_" + _name, _make_bad_graph_test(_name, _text))
 
 
 # =====================================================================
@@ -264,9 +290,10 @@ def reachable_set(g, s):
 
 
 class TestCrossCheck(unittest.TestCase):
-    def test_random_graphs(self):
-        rng = random.Random(113)                 # seed คงที่ -> ผลทดสอบซ้ำได้ทุกครั้ง
-        for trial in range(300):
+    def check_random_graph_batch(self, batch):
+        rng = random.Random(113 + batch)          # seed คงที่ -> ผลทดสอบซ้ำได้ทุกครั้ง
+        for offset in range(30):
+            trial = batch * 30 + offset
             n = rng.randint(2, 7)
             max_extra = n * (n - 1) // 2 - (n - 1)
             g = random_connected_graph(rng, n, rng.randint(0, min(max_extra, 6)))
@@ -307,10 +334,10 @@ class TestCrossCheck(unittest.TestCase):
                     self.assertEqual(len(r.tree_edges), g.n - 1, tag)
                     self.assertEqual(r.unvisited, [], tag)
 
-    def test_random_disconnected_graphs(self):
-        """กราฟไม่เชื่อมโยง: Kruskal ได้ป่า (n - จำนวน component เส้น) และ DFS = BFS ในเซตจุดยอด"""
-        rng = random.Random(7)
-        for _ in range(100):
+    def check_random_disconnected_batch(self, batch):
+        """Kruskal ต้องให้ป่าครอบคลุม และ DFS/BFS ต้องไปถึงจุดยอดชุดเดียวกัน"""
+        rng = random.Random(7 + batch)
+        for _ in range(50):
             n = rng.randint(2, 8)
             pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
             rng.shuffle(pairs)
@@ -328,33 +355,89 @@ class TestCrossCheck(unittest.TestCase):
                 self.assertEqual(set(alg.dfs(g, s).order), set(alg.bfs(g, s).order))
 
 
+def _make_connected_graph_test(batch):
+    def test(self):
+        self.check_random_graph_batch(batch)
+    test.__name__ = f"test_random_graphs_{batch + 1:02d}"
+    return test
+
+
+def _make_disconnected_graph_test(batch):
+    def test(self):
+        self.check_random_disconnected_batch(batch)
+    test.__name__ = f"test_random_disconnected_graphs_{batch + 1:02d}"
+    return test
+
+
+for _batch in range(10):
+    setattr(TestCrossCheck, f"test_random_graphs_{_batch + 1:02d}",
+            _make_connected_graph_test(_batch))
+for _batch in range(2):
+    setattr(TestCrossCheck, f"test_random_disconnected_graphs_{_batch + 1:02d}",
+            _make_disconnected_graph_test(_batch))
+
+
 # =====================================================================
 class TestCLI(unittest.TestCase):
     def run_cli(self, *args):
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        return subprocess.run([sys.executable, MAIN, *args], capture_output=True, text=True,
-                              encoding="utf-8", env=env)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = cli.main(list(args))
+        return SimpleNamespace(returncode=result, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+
+    def test_dfs_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "dfs", "--start", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DFS (Depth-First Search)", r.stdout)
+
+    def test_bfs_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "bfs", "--start", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BFS (Breadth-First Search)", r.stdout)
+
+    def test_dfs_bfs_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "dfs-bfs", "--start", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("DFS (Depth-First Search)", r.stdout)
+        self.assertIn("BFS (Breadth-First Search)", r.stdout)
+
+    def test_all_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "all",
+                         "--start", "0", "--target", "4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for output in ("DFS (Depth-First Search)", "BFS (Breadth-First Search)", "Dijkstra",
+                       "Prim (MST)", "Kruskal (MST)"):
+            self.assertIn(output, r.stdout)
 
     def test_golden_output_sample_all(self):
-        r = self.run_cli(os.path.join("tests", "data", "case01_sample.txt"),
-                         "--algo", "all", "--start", "0", "--target", "4")
-        r2 = subprocess.run([sys.executable, MAIN, os.path.join(DATA, "case01_sample.txt"),
-                             "--algo", "all", "--start", "0", "--target", "4"],
-                            capture_output=True, text=True, encoding="utf-8", cwd=ROOT,
-                            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        r = subprocess.run([sys.executable, MAIN, os.path.join(DATA, "case01_sample.txt"),
+                            "--algo", "all", "--start", "0", "--target", "4"],
+                           capture_output=True, text=True, encoding="utf-8", cwd=ROOT,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                           timeout=CLI_TIMEOUT_SECONDS)
         with open(os.path.join(HERE, "expected", "case01_all.txt"), encoding="utf-8") as f:
             expected = f.read()
-        self.assertEqual(r2.returncode, 0)
+        self.assertEqual(r.returncode, 0, r.stderr)
         # บรรทัดแรกมีชื่อไฟล์ (พาธต่างกันตามเครื่อง) จึงเทียบตั้งแต่บรรทัดที่ 2
-        self.assertEqual(r2.stdout.split("\n", 1)[1], expected.split("\n", 1)[1])
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.split("\n", 1)[1], expected.split("\n", 1)[1])
 
     def test_dijkstra_cli(self):
         r = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "dijkstra",
                          "--source", "0", "--target", "4")
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("เส้นทาง : 0 -> 1 -> 2 -> 4", r.stdout)
         self.assertIn("น้ำหนักรวมที่น้อยที่สุด : 6", r.stdout)
+
+    def test_prim_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case06_complete_k4.txt"),
+                         "--algo", "prim", "--start", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("น้ำหนักรวม : 6", r.stdout)
+
+    def test_kruskal_cli(self):
+        r = self.run_cli(os.path.join(DATA, "case06_complete_k4.txt"), "--algo", "kruskal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("น้ำหนักรวม : 6", r.stdout)
 
     def test_mst_cli_prim_kruskal_agree(self):
         f = os.path.join(DATA, "case06_complete_k4.txt")
@@ -363,28 +446,46 @@ class TestCLI(unittest.TestCase):
         self.assertIn("น้ำหนักรวม : 6", a)
         self.assertIn("น้ำหนักรวม : 6", b)
 
-    def test_errors_exit_code_1(self):
+    def test_invalid_graph_error_exit_code_1(self):
         bad = self.run_cli(os.path.join(DATA, "invalid01_self_loop.txt"), "--algo", "kruskal")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("ข้อผิดพลาด", bad.stderr)
+
+    def test_missing_file_error_exit_code_1(self):
         missing = self.run_cli(os.path.join(DATA, "no_such_file.txt"), "--algo", "kruskal")
         self.assertEqual(missing.returncode, 1)
+
+    def test_out_of_range_vertex_error_exit_code_1(self):
         out_range = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "bfs", "--start", "9")
         self.assertEqual(out_range.returncode, 1)
+
+    def test_missing_start_error_exit_code_1(self):
         no_start = self.run_cli(os.path.join(DATA, "case01_sample.txt"), "--algo", "dfs")
         self.assertEqual(no_start.returncode, 1)
+
+    def test_negative_weight_dijkstra_error_exit_code_1(self):
         neg = self.run_cli(os.path.join(DATA, "case09_negative_weight.txt"), "--algo", "dijkstra",
                            "--source", "0", "--target", "2")
         self.assertEqual(neg.returncode, 1)
 
     def test_menu_mode(self):
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        r = subprocess.run([sys.executable, MAIN, os.path.join(DATA, "case01_sample.txt")],
-                           input="2\n0\n4\n4\n0\n", capture_output=True, text=True,
-                           encoding="utf-8", env=env)
+        inputs = iter(["1", "0", "2", "0", "4", "3", "0", "4", "5", "0", "4", "0"])
+        with patch("builtins.input", side_effect=lambda _prompt="": next(inputs)):
+            r = self.run_cli(os.path.join(DATA, "case01_sample.txt"))
         self.assertEqual(r.returncode, 0)
+        self.assertIn("DFS (Depth-First Search)", r.stdout)
+        self.assertIn("BFS (Breadth-First Search)", r.stdout)
         self.assertIn("น้ำหนักรวมที่น้อยที่สุด : 6", r.stdout)
+        self.assertIn("Prim (MST)", r.stdout)
+        self.assertIn("Kruskal (MST)", r.stdout)
         self.assertIn("น้ำหนักรวม : 8", r.stdout)
+
+    def test_menu_exit(self):
+        with patch("builtins.input", return_value="0"):
+            r = self.run_cli(os.path.join(DATA, "case01_sample.txt"))
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("0) ออกจากโปรแกรม", r.stdout)
+        self.assertNotIn("DFS (Depth-First Search)", r.stdout)
 
 
 if __name__ == "__main__":
